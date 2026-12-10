@@ -227,7 +227,7 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
       }
     }
   };
-  const VERSION = 23;
+  const VERSION = 24;
   let LOG = store.get("asys.log", []);
   function log(m) {
     const d = new Date();
@@ -997,6 +997,7 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
   }
   let rec = null, started = false, awaiting = false, awaitTimer = null, busy = false, micBlocked = false;
   // Liczniki mikrofonu do dziennika: ile razy ruszył, czy dostał dźwięk, czy coś rozpoznał.
+  let quickEnds = 0;
   const MS = { starts: 0, ends: 0, audio: 0, speech: 0, results: 0, lastResult: 0 };
   function micStats() {
     return "startów " + MS.starts + ", końców " + MS.ends + ", dźwięk " + MS.audio + "×, mowa " + MS.speech + "×, rozpoznania " + MS.results + (MS.lastResult ? ", ostatnie " + Math.round((Date.now() - MS.lastResult) / 1e3) + " s temu" : ", jeszcze żadnego");
@@ -1014,6 +1015,8 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
     if (rec) return;
     rec = new SR();
     MS.starts++;
+    const recT0 = Date.now();
+    let recGot = false;
     rec.onaudiostart = function() {
       MS.audio++;
     };
@@ -1025,6 +1028,9 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
     rec.interimResults = true;
     rec.onresult = function(e) {
       MS.results++;
+      recGot = true;
+      if (quickEnds >= 3) log("mikrofon znowu rozpoznaje (po " + quickEnds + " pustych próbach)");
+      quickEnds = 0;
       MS.lastResult = Date.now();
       const last = e.results[e.results.length - 1];
       let all = joinResults(e.results);
@@ -1051,7 +1057,13 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
     rec.onend = function() {
       MS.ends++;
       rec = null;
-      if (!speaking && !busy) setTimeout(startRec, 350);
+      // iPad czasem kończy słuchanie po pół sekundy i nic nie rozpoznaje. Wtedy nie młócimy
+      // co 0,35 s, tylko zwalniamy: 1, 2, 4, 8, 15 s. Pierwsze rozpoznanie wraca do normy.
+      if (!recGot && Date.now() - recT0 < 2e3) quickEnds++;
+      else if (Date.now() - recT0 >= 2e3) quickEnds = 0;
+      const wait = quickEnds >= 3 ? Math.min(15e3, 1e3 * Math.pow(2, quickEnds - 3)) : 350;
+      if (quickEnds === 3) log("mikrofon kończy się od razu, zwalniam próby (" + micStats() + ")");
+      if (!speaking && !busy) setTimeout(startRec, wait);
     };
     try {
       rec.start();
@@ -1810,6 +1822,7 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
     }
     micBlocked = false;
     log("mikrofon przed restartem: " + micStats());
+    quickEnds = 0;
     // Świeży start mikrofonu w samym dotknięciu: iPad czasem „słucha”, a nic nie przekazuje.
     stopRec();
     startRec();
