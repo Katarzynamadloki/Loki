@@ -226,7 +226,7 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
       }
     }
   };
-  const VERSION = 21;
+  const VERSION = 22;
   let LOG = store.get("asys.log", []);
   function log(m) {
     const d = new Date();
@@ -1306,10 +1306,15 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
       }).join("");
     }
     let shortHist = false;
-    const mk = function(withSearch) {
+    // Modele, które odrzucają „myślenie = 0” (nowe Gemini 3.x i te zapamiętane po błędzie 400).
+    const thinkBad = store.get("asys.thinkBad", []);
+    const canNoThink = function(mdl) {
+      return noThink && !/gemini-([3-9]|\d\d)/.test(mdl) && thinkBad.indexOf(mdl) < 0;
+    };
+    const mk = function(withSearch, mdl) {
       const gc = { maxOutputTokens: 800 };
       // Bez ukrytego „myślenia”: szybciej i bez pustych odpowiedzi.
-      if (noThink) gc.thinkingConfig = { thinkingBudget: 0 };
+      if (canNoThink(mdl)) gc.thinkingConfig = { thinkingBudget: 0 };
       // Rozmowa musi zaczynać się od użytkownika, bez pustych wpisów i bez dwóch tych samych ról pod rząd.
       const contents = [];
       (shortHist ? history.slice(-1) : history).forEach(function(m) {
@@ -1327,7 +1332,7 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
     };
     const go = function(mdl, withSearch, plain, limitMs) {
       setStatus(withSearch ? "Myślę i szukam w internecie…" : "Myślę…");
-      return geminiPost(key, mdl, mk(withSearch), plain, limitMs || (withSearch ? 12e3 : 15e3), withSearch ? " + szukanie w internecie" : "");
+      return geminiPost(key, mdl, mk(withSearch, mdl), plain, limitMs || (withSearch ? 12e3 : 15e3), withSearch ? " + szukanie w internecie" : "");
     };
     const remember = function(mdl, plain) {
       if (mdl !== model) {
@@ -1344,6 +1349,7 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
     };
     const wantSearch = S.search === "1" && !skipSearch && searchHint;
     let res = null;
+    let firstM = model;
     try {
       res = await go(model, wantSearch, plainMode);
     } catch (e) {
@@ -1359,6 +1365,7 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
       // Gemini milczy: próbujemy szybszego modelu, a potem drugiego sposobu wysyłania.
       setStatus("Gemini milczy, szukam szybszego modelu…");
       const alt = await pickFastModel(key, model) || model;
+      firstM = alt;
       try {
         res = await go(alt, false, plainMode);
         if (res.r.ok) remember(alt, plainMode);
@@ -1373,55 +1380,71 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
       }
     }
     // 400 „invalid argument”: Google nie mówi, co mu nie pasuje. Zdejmujemy po kolei dodatki.
-    let search400 = wantSearch;
-    if (!res.r.ok && res.r.status === 400) {
-      log("AI 400, szczegóły: " + JSON.stringify(res.j.error || res.j).slice(0, 300));
-      if (noThink) {
-        noThink = false;
-        res = await go(model, search400, plainMode);
-        if (res.r.ok) {
-          store.set("asys.noThink", false);
-          log("zapamiętuję: ten model nie lubi wyłączania myślenia");
-        } else noThink = true;
+    // Działa dla każdego modelu: pierwszego i zapasowych.
+    let search400 = wantSearch, lastModel = firstM;
+    const fix400 = async function(mdl, res0) {
+      let res = res0;
+      if (res.r.ok || res.r.status !== 400) return res;
+      log("AI 400 (" + mdl + "), szczegóły: " + JSON.stringify(res.j.error || res.j).slice(0, 300));
+      const safe = async function(s) {
+        try {
+          return await go(mdl, s, plainMode);
+        } catch (e) {
+          return { r: { ok: false, status: 503 }, j: {} };
+        }
+      };
+      if (canNoThink(mdl)) {
+        thinkBad.push(mdl);
+        log("próbuję bez wyłączania myślenia");
+        res = await safe(search400);
+        if (res.r.ok) store.set("asys.thinkBad", thinkBad);
+        else thinkBad.pop();
       }
       if (!res.r.ok && res.r.status === 400 && search400) {
         search400 = false;
-        res = await go(model, false, plainMode);
+        log("próbuję bez szukania w internecie");
+        res = await safe(false);
       }
       if (!res.r.ok && res.r.status === 400 && history.length > 1) {
         shortHist = true;
         log("próbuję z samym ostatnim pytaniem");
-        res = await go(model, search400, plainMode);
+        res = await safe(search400);
         if (res.r.ok) history = history.slice(-1);
         shortHist = false;
       }
-      if (!res.r.ok && res.r.status === 400) {
-        // Ostatecznie: inny model (pętla niżej).
-        res = { r: { ok: false, status: 404 }, j: res.j };
-      }
-    }
+      // Dalej 400: traktujemy jak niedziałający model i bierzemy następny.
+      if (!res.r.ok && res.r.status === 400) res = { r: { ok: false, status: 404, was400: true }, j: res.j };
+      return res;
+    };
+    res = await fix400(firstM, res);
     // Model nie istnieje (404), limit tego modelu się skończył (429) albo jest przeciążony (500/503):
     // próbujemy kolejnych modeli. Darmowe limity Google są osobne dla każdego modelu.
-    const tried = [model];
-    while (!res.r.ok && [404, 429, 500, 503].indexOf(res.r.status) > -1 && tried.length < 4) {
+    const tried = firstM === model ? [model] : [model, firstM];
+    while (!res.r.ok && [404, 429, 500, 503].indexOf(res.r.status) > -1 && tried.length < 5) {
       setStatus(res.r.status === 404 ? "Szukam działającego modelu…" : "Ten model jest zajęty, próbuję innego…");
       const pick = await pickFastModel(key, tried);
       if (!pick) break;
       tried.push(pick);
+      lastModel = pick;
       try {
         res = await go(pick, search400, plainMode);
       } catch (e) {
         res = { r: { ok: false, status: 503 }, j: {} };
       }
+      res = await fix400(pick, res);
       if (res.r.ok) remember(pick, plainMode);
     }
-    if (!res.r.ok && res.r.status !== 429 && wantSearch) {
-      res = await go(model, false, plainMode);
+    if (res.r.was400) res = { r: { ok: false, status: 400 }, j: res.j };
+    if (!res.r.ok && [400, 429].indexOf(res.r.status) < 0 && search400) {
+      try {
+        res = await go(model, false, plainMode);
+      } catch (e) {
+      }
     }
     const r = res.r, j = res.j;
     if (r.status === 429) throw new Error("darmowy limit Gemini na teraz się skończył (sprawdziłem kilka modeli). Odczekaj minutę; jeśli dalej to samo, limit dzienny wróci jutro.");
     if (r.status === 503 || r.status === 500) throw new Error("serwery Gemini są teraz przeciążone (sprawdziłem kilka modeli). Spróbuj za kilka minut.");
-    if (!r.ok) throw new Error((j.error && j.error.message || "kod " + r.status) + " [model: " + model + "]");
+    if (!r.ok) throw new Error((j.error && j.error.message || "kod " + r.status) + " [model: " + lastModel + "]");
     const parts = j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts || [];
     return parts.map(function(p) {
       return p.text || "";
