@@ -226,7 +226,7 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
       }
     }
   };
-  const VERSION = 19;
+  const VERSION = 20;
   let LOG = store.get("asys.log", []);
   function log(m) {
     const d = new Date();
@@ -995,6 +995,14 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
     if (!busy && !speaking) setTimeout(startRec, 300);
   }
   let rec = null, started = false, awaiting = false, awaitTimer = null, busy = false, micBlocked = false;
+  // Liczniki mikrofonu do dziennika: ile razy ruszył, czy dostał dźwięk, czy coś rozpoznał.
+  const MS = { starts: 0, ends: 0, audio: 0, speech: 0, results: 0, lastResult: 0 };
+  function micStats() {
+    return "startów " + MS.starts + ", końców " + MS.ends + ", dźwięk " + MS.audio + "×, mowa " + MS.speech + "×, rozpoznania " + MS.results + (MS.lastResult ? ", ostatnie " + Math.round((Date.now() - MS.lastResult) / 1e3) + " s temu" : ", jeszcze żadnego");
+  }
+  setInterval(function() {
+    if (started && MS.starts && (!MS.lastResult || Date.now() - MS.lastResult > 3e5)) log("mikrofon (co 5 min): " + micStats());
+  }, 3e5);
   function setStatus(t) {
     $("status").textContent = t;
   }
@@ -1004,10 +1012,19 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
     if (ytPlaying && !awaiting) return;
     if (rec) return;
     rec = new SR();
+    MS.starts++;
+    rec.onaudiostart = function() {
+      MS.audio++;
+    };
+    rec.onspeechstart = function() {
+      MS.speech++;
+    };
     rec.lang = "pl-PL";
     rec.continuous = true;
     rec.interimResults = true;
     rec.onresult = function(e) {
+      MS.results++;
+      MS.lastResult = Date.now();
       const last = e.results[e.results.length - 1];
       let all = joinResults(e.results);
       $("heard").textContent = all;
@@ -1031,6 +1048,7 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
       }
     };
     rec.onend = function() {
+      MS.ends++;
       rec = null;
       if (!speaking && !busy) setTimeout(startRec, 350);
     };
@@ -1132,6 +1150,7 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
     clearTimeout(awaitTimer);
     awaitTimer = setTimeout(function() {
       awaiting = false;
+      if (Date.now() - MS.lastResult > 9e3) log("przez 9 s po stuknięciu nic nie rozpoznano · " + micStats());
       document.body.classList.remove("listening");
       if (resumeAfter && yt) {
         resumeAfter = false;
@@ -1698,6 +1717,10 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
       resumeAfter = true;
     }
     micBlocked = false;
+    log("mikrofon przed restartem: " + micStats());
+    // Świeży start mikrofonu w samym dotknięciu: iPad czasem „słucha”, a nic nie przekazuje.
+    stopRec();
+    startRec();
     listenOnce();
   });
   function renderCharList() {
