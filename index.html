@@ -200,6 +200,7 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
     <button class="btn" id="testBtn">Test głosu</button>
     <button class="btn" id="forgetBtn">Zapomnij rozmowę</button>
     <button class="btn" id="logBtn">Dziennik (diagnostyka)</button>
+    <button class="btn" id="aiTestBtn">Test połączenia z AI</button>
     <button class="btn" id="closeBtn">Zamknij</button>
   </div>
 </div></div>
@@ -225,7 +226,7 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
       }
     }
   };
-  const VERSION = 17;
+  const VERSION = 18;
   let LOG = store.get("asys.log", []);
   function log(m) {
     const d = new Date();
@@ -1173,6 +1174,100 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
       return pad(x.getHours()) + ":" + pad(x.getMinutes()) + " " + r.text;
     }).join("; ") : "brak") + ".";
   }
+  let plainMode = store.get("asys.plain", false);
+  const GEM = "https://generativelanguage.googleapis.com/v1beta/";
+  function withLimit(p, ms, msg) {
+    return Promise.race([p, new Promise(function(_, rej) {
+      setTimeout(function() {
+        rej(new Error(msg));
+      }, ms);
+    })]);
+  }
+  // plain = wysyłka jako text/plain: przeglądarka nie robi wtedy dodatkowego zapytania wstępnego (CORS).
+  async function geminiPost(key, mdl, body, plain, ms, note) {
+    const t0 = Date.now(), sec = function() {
+      return ((Date.now() - t0) / 1e3).toFixed(1) + " s";
+    };
+    log("AI → " + mdl + (note || "") + (plain ? " [prosty sposób]" : "") + (noThink ? "" : " (z myśleniem)"));
+    let r2;
+    try {
+      r2 = await withLimit(fetch(GEM + "models/" + encodeURIComponent(mdl) + ":generateContent?key=" + encodeURIComponent(key), { method: "POST", headers: { "content-type": plain ? "text/plain;charset=UTF-8" : "application/json" }, body: JSON.stringify(body) }), ms, "Gemini nie odpowiada od " + Math.round(ms / 1e3) + " sekund");
+    } catch (e) {
+      log("AI ✗ po " + sec() + ": " + (e && e.message || e));
+      throw e;
+    }
+    let j2 = {};
+    try {
+      j2 = await r2.json();
+    } catch (e) {
+    }
+    log("AI ← kod " + r2.status + " po " + sec() + (r2.ok ? "" : ": " + String(j2.error && j2.error.message || "").slice(0, 120)));
+    return { r: r2, j: j2 };
+  }
+  // Wybiera najszybszy stabilny model „flash” (najchętniej „flash-lite”), inny niż obecny.
+  async function pickFastModel(key, current) {
+    const t0 = Date.now();
+    try {
+      const lr = await withLimit(fetch(GEM + "models?pageSize=200&key=" + encodeURIComponent(key)), 8e3, "lista modeli nie przyszła w 8 s");
+      const lj = await lr.json();
+      if (!lr.ok) throw new Error("kod " + lr.status + ": " + (lj.error && lj.error.message || ""));
+      const names = (lj.models || []).filter(function(m) {
+        return (m.supportedGenerationMethods || []).indexOf("generateContent") > -1;
+      }).map(function(m) {
+        return m.name.replace("models/", "");
+      });
+      const ver = function(n) {
+        return parseFloat((n.match(/gemini-(\d+(?:\.\d+)?)/) || [])[1] || 0);
+      };
+      const ok = names.filter(function(n) {
+        return /flash/.test(n) && !/(image|tts|live|audio|exp|preview|thinking|latest|native|embedding)/.test(n);
+      }).sort(function(a, b) {
+        return (/lite/.test(b) ? 1 : 0) - (/lite/.test(a) ? 1 : 0) || ver(b) - ver(a) || a.length - b.length;
+      });
+      const pick = ok.filter(function(n) {
+        return n !== current;
+      })[0] || ok[0] || null;
+      log("lista modeli po " + ((Date.now() - t0) / 1e3).toFixed(1) + " s, wybieram: " + (pick || "brak"));
+      return pick;
+    } catch (e) {
+      log("lista modeli ✗: " + (e && e.message || e));
+      return null;
+    }
+  }
+  async function testAI() {
+    const key = S.key;
+    if (!key) {
+      log("TEST: brak klucza w ustawieniach");
+      return "Najpierw wklej klucz i zapisz.";
+    }
+    log("=== TEST POŁĄCZENIA Z AI");
+    const out = [];
+    const t0 = Date.now();
+    try {
+      const r = await withLimit(fetch("https://api.open-meteo.com/v1/forecast?latitude=52.2&longitude=21&current=temperature_2m"), 8e3, "brak odpowiedzi w 8 s");
+      log("TEST internet (pogoda): kod " + r.status + " po " + ((Date.now() - t0) / 1e3).toFixed(1) + " s");
+      out.push("internet: " + (r.ok ? "OK" : "kod " + r.status));
+    } catch (e) {
+      log("TEST internet (pogoda) ✗: " + e.message);
+      out.push("internet: BŁĄD");
+    }
+    const pick = await pickFastModel(key, "");
+    out.push("lista modeli: " + (pick ? "OK" : "BŁĄD"));
+    const mdl = S.model || defModel("gemini");
+    const body = { contents: [{ role: "user", parts: [{ text: "Odpowiedz jednym słowem: OK" }] }], generationConfig: { maxOutputTokens: 20 } };
+    const tries = [[mdl, false], [mdl, true]];
+    if (pick && pick !== mdl) tries.push([pick, false]);
+    for (let i = 0; i < tries.length; i++) {
+      try {
+        const res = await geminiPost(key, tries[i][0], body, tries[i][1], 15e3, " (test)");
+        out.push(tries[i][0] + (tries[i][1] ? " prosty" : " zwykły") + ": " + (res.r.ok ? "OK" : "kod " + res.r.status));
+      } catch (e) {
+        out.push(tries[i][0] + (tries[i][1] ? " prosty" : " zwykły") + ": cisza");
+      }
+    }
+    log("TEST wynik: " + out.join(" · "));
+    return out.join("\n");
+  }
   async function callAI() {
     const key = S.key;
     let model = S.model || defModel(S.provider);
@@ -1200,66 +1295,68 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
       if (withSearch) b.tools = [{ google_search: {} }];
       return b;
     };
-    const go = async function(mdl, withSearch) {
-      const url = "https://generativelanguage.googleapis.com/v1beta/models/" + encodeURIComponent(mdl) + ":generateContent?key=" + encodeURIComponent(key);
+    const go = function(mdl, withSearch, plain, limitMs) {
       setStatus(withSearch ? "Myślę i szukam w internecie…" : "Myślę…");
-      const t0 = Date.now();
-      log("AI → " + mdl + (withSearch ? " + szukanie w internecie" : "") + (noThink ? "" : " (z myśleniem)"));
-      let r2;
-      try {
-        r2 = await Promise.race([fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(mk(withSearch)) }), new Promise(function(_, rej) {
-          setTimeout(function() {
-            rej(new Error(withSearch ? "Wyszukiwanie trwa za długo" : "Gemini nie odpowiada od 25 sekund"));
-          }, withSearch ? 12e3 : 25e3);
-        })]);
-      } catch (e) {
-        log("AI ✗ po " + ((Date.now() - t0) / 1e3).toFixed(1) + " s: " + (e && e.message || e));
-        throw e;
+      return geminiPost(key, mdl, mk(withSearch), plain, limitMs || (withSearch ? 12e3 : 15e3), withSearch ? " + szukanie w internecie" : "");
+    };
+    const remember = function(mdl, plain) {
+      if (mdl !== model) {
+        model = mdl;
+        S.model = mdl;
+        store.set("asys.settings", S);
+        log("zapamiętuję model: " + mdl);
       }
-      let j2 = {};
-      try {
-        j2 = await r2.json();
-      } catch (e) {
+      if (plain !== plainMode) {
+        plainMode = plain;
+        store.set("asys.plain", plain);
+        log("zapamiętuję sposób wysyłania: " + (plain ? "prosty" : "zwykły"));
       }
-      log("AI ← kod " + r2.status + " po " + ((Date.now() - t0) / 1e3).toFixed(1) + " s" + (r2.ok ? "" : ": " + String(j2.error && j2.error.message || "").slice(0, 120)));
-      return { r: r2, j: j2 };
     };
     const wantSearch = S.search === "1" && !skipSearch && searchHint;
-    let res;
+    let res = null;
     try {
-      res = await go(model, wantSearch);
+      res = await go(model, wantSearch, plainMode);
     } catch (e) {
-      if (!wantSearch) throw e;
-      res = await go(model, false);
+      if (wantSearch) {
+        try {
+          res = await go(model, false, plainMode);
+        } catch (e2) {
+          res = null;
+        }
+      }
+    }
+    if (!res) {
+      // Gemini milczy: próbujemy szybszego modelu, a potem drugiego sposobu wysyłania.
+      setStatus("Gemini milczy, szukam szybszego modelu…");
+      const alt = await pickFastModel(key, model) || model;
+      try {
+        res = await go(alt, false, plainMode);
+        if (res.r.ok) remember(alt, plainMode);
+      } catch (e) {
+        try {
+          setStatus("Próbuję innego sposobu połączenia…");
+          res = await go(alt, false, !plainMode, 12e3);
+          if (res.r.ok) remember(alt, !plainMode);
+        } catch (e2) {
+          throw new Error("Gemini nie odpowiada (sprawdziłem 2 modele i 2 sposoby połączenia). Ustawienia → „Test połączenia z AI” powie więcej.");
+        }
+      }
     }
     if (!res.r.ok && res.r.status === 400 && noThink && /think/i.test(JSON.stringify(res.j))) {
       noThink = false;
       store.set("asys.noThink", false);
-      res = await go(model, wantSearch);
+      res = await go(model, wantSearch, plainMode);
     }
     if (!res.r.ok && res.r.status === 404) {
       setStatus("Szukam działającego modelu…");
-      const lr = await fetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=" + encodeURIComponent(key));
-      const lj = await lr.json();
-      const names = (lj && lj.models || []).filter(function(m) {
-        return (m.supportedGenerationMethods || []).indexOf("generateContent") > -1;
-      }).map(function(m) {
-        return m.name.replace("models/", "");
-      });
-      const pick = names.filter(function(n) {
-        return /flash/.test(n) && !/(image|tts|live|audio|lite|exp|preview|thinking)/.test(n);
-      })[0] || names.filter(function(n) {
-        return /flash/.test(n);
-      })[0] || names[0];
+      const pick = await pickFastModel(key, model);
       if (pick) {
-        model = pick;
-        S.model = pick;
-        store.set("asys.settings", S);
-        res = await go(model, wantSearch);
+        res = await go(pick, wantSearch, plainMode);
+        if (res.r.ok) remember(pick, plainMode);
       }
     }
     if (!res.r.ok && res.r.status !== 429 && wantSearch) {
-      res = await go(model, false);
+      res = await go(model, false, plainMode);
     }
     const r = res.r, j = res.j;
     if (r.status === 429) throw new Error("darmowy limit Gemini na teraz się skończył. Odczekaj minutę; jeśli dalej to samo, limit dzienny wróci jutro.");
@@ -1493,12 +1590,15 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
     searchHint = needsSearch(text);
     if (wantsWeather(text)) {
       setStatus("Sprawdzam pogodę…");
+      const tw = Date.now();
       try {
         await Promise.race([getWeather(), new Promise(function(r) {
           setTimeout(r, 8e3);
         })]);
         if (weatherText) skipSearch = true;
+        log(weatherText ? "pogoda pobrana po " + ((Date.now() - tw) / 1e3).toFixed(1) + " s (" + weatherText.slice(0, 40) + "…)" : "pogoda: brak (wpisz miasto w ustawieniach albo zezwól na lokalizację)");
       } catch (e) {
+        log("pogoda ✗: " + (e && e.message || e));
       }
       setStatus("Myślę…");
     }
@@ -1759,6 +1859,18 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
     speak("Tak brzmię jako " + cur().name + ". Czy to wystarczająco dramatycznie?", true);
   });
   $("logBtn").addEventListener("click", openLog);
+  $("aiTestBtn").addEventListener("click", function() {
+    const b = $("aiTestBtn");
+    if (b.disabled) return;
+    S.key = $("sKey").value.trim() || S.key;
+    b.disabled = true;
+    b.textContent = "Testuję… (do minuty)";
+    testAI().then(function(txt) {
+      b.disabled = false;
+      b.textContent = "Test połączenia z AI";
+      openLog();
+    });
+  });
   $("logClose").addEventListener("click", function() {
     $("logBox").classList.remove("on");
   });
