@@ -136,6 +136,7 @@ html.lite .avatar{transition:none}
 .ytX{min-height:40px;border-radius:20px;border:1px solid #ffffff33;background:#ffffff1a;padding:0 14px;cursor:pointer;flex:none}
 .ytWrap{position:relative;padding-top:56.25%;border-radius:14px;overflow:hidden;background:#000}
 .ytWrap iframe,.ytWrap #ytFrame{position:absolute;inset:0;width:100%;height:100%;border:0}
+.yt.notFound .ytWrap{display:none}
 .ytLink{display:none;margin-top:10px;min-height:48px;align-items:center;justify-content:center;border-radius:24px;background:#e11d48;color:#fff;text-decoration:none;font-weight:700;width:100%}
 body.music .avatar{width:min(32vw,170px);height:min(32vw,170px)}
 body.music .name{font-size:26px}
@@ -226,7 +227,7 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
       }
     }
   };
-  const VERSION = 22;
+  const VERSION = 23;
   let LOG = store.get("asys.log", []);
   function log(m) {
     const d = new Date();
@@ -1491,6 +1492,7 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
   }
   function playYT(id, title) {
     $("ytBox").classList.add("on");
+    $("ytBox").classList.remove("notFound");
     $("ytTitle").textContent = title || "";
     $("ytLink").style.display = "none";
     musicState();
@@ -1537,27 +1539,59 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
       resumeAfter = true;
     }
   }
+  // Sprawdza, czy film istnieje i można go osadzić (noembed podaje tytuł).
+  async function checkVideo(id) {
+    try {
+      const r = await withLimit(fetch("https://noembed.com/embed?url=" + encodeURIComponent("https://www.youtube.com/watch?v=" + id)), 6e3, "noembed milczy");
+      const j = await r.json();
+      if (j && j.title && !j.error) return { id, title: j.title };
+      log("YT: film " + id + " nie istnieje (" + (j && j.error || "brak tytułu") + ")");
+    } catch (e) {
+      log("YT: sprawdzanie " + id + " ✗: " + (e && e.message || e));
+    }
+    return null;
+  }
   async function findVideo(q) {
-    const ask1 = "Znajdź w internecie na YouTube: " + q + ". Najlepiej oficjalne nagranie lub teledysk. Odpowiedz WYŁĄCZNIE identyfikatorami filmów (11 znaków z adresu youtube.com/watch?v=), maksymalnie trzy, oddzielone spacją. Bez żadnego innego tekstu.";
+    // 1) Wyszukiwarka YouTube przez ten sam klucz Google (działa, jeśli w projekcie klucza włączono „YouTube Data API v3”).
+    if (S.provider !== "claude" && S.key && store.get("asys.ytApi", true)) {
+      try {
+        const r = await withLimit(fetch("https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&videoEmbeddable=true&maxResults=3&q=" + encodeURIComponent(q) + "&key=" + encodeURIComponent(S.key)), 8e3, "YouTube milczy");
+        const j = await r.json();
+        if (r.ok && j.items && j.items.length) {
+          const it = j.items[0];
+          log("YT: znalazłem przez wyszukiwarkę YouTube: " + it.snippet.title);
+          return { id: it.id.videoId, title: it.snippet.title };
+        }
+        const msg = String(j.error && j.error.message || "brak wyników").slice(0, 140);
+        log("YT: wyszukiwarka YouTube ✗ kod " + r.status + ": " + msg);
+        if (r.status === 403 && /not been used|disabled|blocked|not enabled/i.test(msg)) store.set("asys.ytApi", false);
+      } catch (e) {
+        log("YT: wyszukiwarka YouTube ✗: " + (e && e.message || e));
+      }
+    }
+    // 2) Gemini z wyszukiwaniem Google.
+    const ask1 = "Znajdź w Google film na YouTube: " + q + ". Najlepiej oficjalne nagranie lub teledysk. Podaj pełne adresy https://www.youtube.com/watch?v=… maksymalnie trzech filmów, każdy w osobnej linii. Bez innego tekstu.";
     let txt = "";
     try {
       txt = await callOnce(ask1, true);
     } catch (e) {
+      log("YT: Gemini ✗: " + (e && e.message || e));
       return null;
     }
+    log("YT: Gemini podał: " + String(txt).replace(/\s+/g, " ").slice(0, 160));
     const ids = [];
     let m;
-    const re = /(?:v=|youtu\.be\/|embed\/)?([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])/g;
-    while ((m = re.exec(txt)) && ids.length < 4) {
-      if (ids.indexOf(m[1]) < 0 && /[0-9_-]|[A-Z].*[a-z]|[a-z].*[A-Z]/.test(m[1])) ids.push(m[1]);
+    const re = /(?:v=|youtu\.be\/|embed\/|shorts\/)([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])/g;
+    while ((m = re.exec(txt)) && ids.length < 4) if (ids.indexOf(m[1]) < 0) ids.push(m[1]);
+    if (!ids.length) {
+      const re2 = /(?:^|[^A-Za-z0-9_-])([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])/g;
+      while ((m = re2.exec(txt)) && ids.length < 4) {
+        if (ids.indexOf(m[1]) < 0 && /[0-9_-]|[A-Z].*[a-z]|[a-z].*[A-Z]/.test(m[1])) ids.push(m[1]);
+      }
     }
     for (let i = 0; i < ids.length; i++) {
-      try {
-        const r = await fetch("https://noembed.com/embed?url=" + encodeURIComponent("https://www.youtube.com/watch?v=" + ids[i]));
-        const j = await r.json();
-        if (j && j.title && !j.error) return { id: ids[i], title: j.title };
-      } catch (e) {
-      }
+      const v = await checkVideo(ids[i]);
+      if (v) return v;
     }
     return null;
   }
@@ -1565,16 +1599,18 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
     setStatus("Szukam na YouTube…");
     const v = await findVideo(q);
     if (v) {
+      $("ytBox").classList.remove("notFound");
       playYT(v.id, v.title);
       setStatus(ytPlaying ? "" : "Stuknij ▶ w okienku, żeby zagrało");
     } else {
-      $("ytBox").classList.add("on");
+      // Bez pustej czarnej ramki: sam napis i duży czerwony przycisk.
+      $("ytBox").classList.add("on", "notFound");
       $("ytTitle").textContent = "Nie znalazłem: " + q;
       const a = $("ytLink");
       a.href = "https://www.youtube.com/results?search_query=" + encodeURIComponent(q);
       a.style.display = "inline-flex";
       musicState();
-      speak("Nie mogę tego znaleźć. Stuknij przycisk, otworzę wyniki w YouTube.");
+      speak("Nie mogę tego znaleźć. Stuknij czerwony przycisk, otworzę wyniki w YouTube.");
     }
   }
   function doActions(text) {
