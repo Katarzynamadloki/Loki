@@ -226,7 +226,7 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
       }
     }
   };
-  const VERSION = 20;
+  const VERSION = 21;
   let LOG = store.get("asys.log", []);
   function log(m) {
     const d = new Date();
@@ -1305,13 +1305,23 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
         return b.text;
       }).join("");
     }
+    let shortHist = false;
     const mk = function(withSearch) {
       const gc = { maxOutputTokens: 800 };
       // Bez ukrytego „myślenia”: szybciej i bez pustych odpowiedzi.
       if (noThink) gc.thinkingConfig = { thinkingBudget: 0 };
-      const b = { systemInstruction: { parts: [{ text: sysPrompt() }] }, contents: history.map(function(m) {
-        return { role: m.r === "u" ? "user" : "model", parts: [{ text: m.t }] };
-      }), generationConfig: gc };
+      // Rozmowa musi zaczynać się od użytkownika, bez pustych wpisów i bez dwóch tych samych ról pod rząd.
+      const contents = [];
+      (shortHist ? history.slice(-1) : history).forEach(function(m) {
+        const t = String(m.t || "").trim();
+        if (!t) return;
+        const role = m.r === "u" ? "user" : "model";
+        if (!contents.length && role !== "user") return;
+        const last = contents[contents.length - 1];
+        if (last && last.role === role) last.parts[0].text += "\n" + t;
+        else contents.push({ role, parts: [{ text: t }] });
+      });
+      const b = { systemInstruction: { parts: [{ text: sysPrompt() }] }, contents, generationConfig: gc };
       if (withSearch) b.tools = [{ google_search: {} }];
       return b;
     };
@@ -1362,10 +1372,33 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
         }
       }
     }
-    if (!res.r.ok && res.r.status === 400 && noThink && /think/i.test(JSON.stringify(res.j))) {
-      noThink = false;
-      store.set("asys.noThink", false);
-      res = await go(model, wantSearch, plainMode);
+    // 400 „invalid argument”: Google nie mówi, co mu nie pasuje. Zdejmujemy po kolei dodatki.
+    let search400 = wantSearch;
+    if (!res.r.ok && res.r.status === 400) {
+      log("AI 400, szczegóły: " + JSON.stringify(res.j.error || res.j).slice(0, 300));
+      if (noThink) {
+        noThink = false;
+        res = await go(model, search400, plainMode);
+        if (res.r.ok) {
+          store.set("asys.noThink", false);
+          log("zapamiętuję: ten model nie lubi wyłączania myślenia");
+        } else noThink = true;
+      }
+      if (!res.r.ok && res.r.status === 400 && search400) {
+        search400 = false;
+        res = await go(model, false, plainMode);
+      }
+      if (!res.r.ok && res.r.status === 400 && history.length > 1) {
+        shortHist = true;
+        log("próbuję z samym ostatnim pytaniem");
+        res = await go(model, search400, plainMode);
+        if (res.r.ok) history = history.slice(-1);
+        shortHist = false;
+      }
+      if (!res.r.ok && res.r.status === 400) {
+        // Ostatecznie: inny model (pętla niżej).
+        res = { r: { ok: false, status: 404 }, j: res.j };
+      }
     }
     // Model nie istnieje (404), limit tego modelu się skończył (429) albo jest przeciążony (500/503):
     // próbujemy kolejnych modeli. Darmowe limity Google są osobne dla każdego modelu.
@@ -1376,7 +1409,7 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
       if (!pick) break;
       tried.push(pick);
       try {
-        res = await go(pick, wantSearch, plainMode);
+        res = await go(pick, search400, plainMode);
       } catch (e) {
         res = { r: { ok: false, status: 503 }, j: {} };
       }
