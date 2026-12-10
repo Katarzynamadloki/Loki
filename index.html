@@ -226,7 +226,7 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
       }
     }
   };
-  const VERSION = 18;
+  const VERSION = 19;
   let LOG = store.get("asys.log", []);
   function log(m) {
     const d = new Date();
@@ -1224,9 +1224,10 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
       }).sort(function(a, b) {
         return (/lite/.test(b) ? 1 : 0) - (/lite/.test(a) ? 1 : 0) || ver(b) - ver(a) || a.length - b.length;
       });
+      const ex = [].concat(current || []);
       const pick = ok.filter(function(n) {
-        return n !== current;
-      })[0] || ok[0] || null;
+        return ex.indexOf(n) < 0;
+      })[0] || null;
       log("lista modeli po " + ((Date.now() - t0) / 1e3).toFixed(1) + " s, wybieram: " + (pick || "brak"));
       return pick;
     } catch (e) {
@@ -1347,19 +1348,27 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
       store.set("asys.noThink", false);
       res = await go(model, wantSearch, plainMode);
     }
-    if (!res.r.ok && res.r.status === 404) {
-      setStatus("Szukam działającego modelu…");
-      const pick = await pickFastModel(key, model);
-      if (pick) {
+    // Model nie istnieje (404), limit tego modelu się skończył (429) albo jest przeciążony (500/503):
+    // próbujemy kolejnych modeli. Darmowe limity Google są osobne dla każdego modelu.
+    const tried = [model];
+    while (!res.r.ok && [404, 429, 500, 503].indexOf(res.r.status) > -1 && tried.length < 4) {
+      setStatus(res.r.status === 404 ? "Szukam działającego modelu…" : "Ten model jest zajęty, próbuję innego…");
+      const pick = await pickFastModel(key, tried);
+      if (!pick) break;
+      tried.push(pick);
+      try {
         res = await go(pick, wantSearch, plainMode);
-        if (res.r.ok) remember(pick, plainMode);
+      } catch (e) {
+        res = { r: { ok: false, status: 503 }, j: {} };
       }
+      if (res.r.ok) remember(pick, plainMode);
     }
     if (!res.r.ok && res.r.status !== 429 && wantSearch) {
       res = await go(model, false, plainMode);
     }
     const r = res.r, j = res.j;
-    if (r.status === 429) throw new Error("darmowy limit Gemini na teraz się skończył. Odczekaj minutę; jeśli dalej to samo, limit dzienny wróci jutro.");
+    if (r.status === 429) throw new Error("darmowy limit Gemini na teraz się skończył (sprawdziłem kilka modeli). Odczekaj minutę; jeśli dalej to samo, limit dzienny wróci jutro.");
+    if (r.status === 503 || r.status === 500) throw new Error("serwery Gemini są teraz przeciążone (sprawdziłem kilka modeli). Spróbuj za kilka minut.");
     if (!r.ok) throw new Error((j.error && j.error.message || "kod " + r.status) + " [model: " + model + "]");
     const parts = j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts || [];
     return parts.map(function(p) {
