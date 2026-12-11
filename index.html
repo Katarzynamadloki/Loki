@@ -227,7 +227,7 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
       }
     }
   };
-  const VERSION = 24;
+  const VERSION = 25;
   let LOG = store.get("asys.log", []);
   function log(m) {
     const d = new Date();
@@ -1206,6 +1206,7 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
       return pad(x.getHours()) + ":" + pad(x.getMinutes()) + " " + r.text;
     }).join("; ") : "brak") + ".";
   }
+  let last429 = null;
   let plainMode = store.get("asys.plain", false);
   const GEM = "https://generativelanguage.googleapis.com/v1beta/";
   function withLimit(p, ms, msg) {
@@ -1233,7 +1234,20 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
       j2 = await r2.json();
     } catch (e) {
     }
-    log("AI ← kod " + r2.status + " po " + sec() + (r2.ok ? "" : ": " + String(j2.error && j2.error.message || "").slice(0, 120)));
+    log("AI ← kod " + r2.status + " po " + sec() + (r2.ok ? "" : ": " + String(j2.error && j2.error.message || "").slice(0, r2.status === 429 ? 400 : 120)));
+    if (r2.status === 429) {
+      // Google podaje, który limit się skończył (na minutę/dzień, ile wynosi) i kiedy spróbować znowu.
+      const det = (j2.error && j2.error.details || []), q = [];
+      let wait = "";
+      det.forEach(function(d) {
+        (d.violations || []).forEach(function(v) {
+          q.push((v.quotaId || v.quotaMetric || "?") + (v.quotaValue ? " = " + v.quotaValue : ""));
+        });
+        if (d.retryDelay) wait = d.retryDelay;
+      });
+      last429 = { model: mdl, quotas: q.join("; "), wait, perDay: /PerDay/i.test(q.join(" ")), zero: /= 0\b/.test(q.join(" ")) };
+      log("LIMIT (" + mdl + "): " + (q.join("; ") || "Google nie podał którego") + (wait ? " · spróbuj za " + wait : ""));
+    }
     return { r: r2, j: j2 };
   }
   // Wybiera najszybszy stabilny model „flash” (najchętniej „flash-lite”), inny niż obecny.
@@ -1433,7 +1447,7 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
     // Model nie istnieje (404), limit tego modelu się skończył (429) albo jest przeciążony (500/503):
     // próbujemy kolejnych modeli. Darmowe limity Google są osobne dla każdego modelu.
     const tried = firstM === model ? [model] : [model, firstM];
-    while (!res.r.ok && [404, 429, 500, 503].indexOf(res.r.status) > -1 && tried.length < 5) {
+    while (!res.r.ok && [404, 429, 500, 503].indexOf(res.r.status) > -1 && tried.length < (res.r.status === 429 ? 3 : 5)) {
       setStatus(res.r.status === 404 ? "Szukam działającego modelu…" : "Ten model jest zajęty, próbuję innego…");
       const pick = await pickFastModel(key, tried);
       if (!pick) break;
@@ -1455,7 +1469,12 @@ button.chip{cursor:pointer;font:inherit;font-size:14px;color:var(--ink)}
       }
     }
     const r = res.r, j = res.j;
-    if (r.status === 429) throw new Error("darmowy limit Gemini na teraz się skończył (sprawdziłem kilka modeli). Odczekaj minutę; jeśli dalej to samo, limit dzienny wróci jutro.");
+    if (r.status === 429) {
+      const L = last429 || {};
+      if (L.zero) throw new Error("Google daje temu kluczowi 0 darmowych zapytań do modelu " + L.model + ". Darmowy plan go nie obejmuje – w Google AI Studio trzeba włączyć płatności albo wybrać inny model.");
+      if (L.perDay) throw new Error("skończył się dzienny darmowy limit Gemini (" + L.model + "). Wróci jutro o 9:00.");
+      throw new Error("limit Gemini na minutę (" + (L.model || "model") + "). Spróbuj za " + (L.wait || "minutę") + ".");
+    }
     if (r.status === 503 || r.status === 500) throw new Error("serwery Gemini są teraz przeciążone (sprawdziłem kilka modeli). Spróbuj za kilka minut.");
     if (!r.ok) throw new Error((j.error && j.error.message || "kod " + r.status) + " [model: " + lastModel + "]");
     const parts = j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts || [];
